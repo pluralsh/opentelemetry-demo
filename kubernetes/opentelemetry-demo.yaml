@@ -18297,7 +18297,7 @@ spec:
             timeoutSeconds: 1
           resources:
             limits:
-              memory: 400Mi
+              memory: 800Mi
           volumeMounts:
       securityContext:
         fsGroup: 10001

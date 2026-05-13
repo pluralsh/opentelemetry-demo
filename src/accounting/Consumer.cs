@@ -130,7 +130,16 @@ internal class Consumer : IDisposable
                 OrderId = order.OrderId
             };
             dbContext.Add(shipping);
-            dbContext.SaveChanges();
+
+            try
+            {
+                dbContext.SaveChanges();
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException pgEx && pgEx.SqlState == "23505")
+            {
+                _logger.LogWarning("Duplicate order ID detected, skipping: {OrderId}", order.OrderId);
+                // This is expected with Kafka at-least-once delivery semantics
+            }
         }
         catch (Exception ex)
         {

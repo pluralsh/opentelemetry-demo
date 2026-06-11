@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using Confluent.Kafka;
-using Microsoft.Extensions.Logging;
-using Oteldemo;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Oteldemo;
 using System.Diagnostics;
 
 namespace Accounting;
@@ -22,7 +23,6 @@ internal class DBContext : DbContext
         optionsBuilder.UseNpgsql(connectionString).UseSnakeCaseNamingConvention();
     }
 }
-
 
 internal class Consumer : IDisposable
 {
@@ -132,10 +132,25 @@ internal class Consumer : IDisposable
             dbContext.Add(shipping);
             dbContext.SaveChanges();
         }
+        catch (DbUpdateException ex) when (IsDuplicateOrderInsert(ex.InnerException))
+        {
+            var orderId = OrderResult.Parser.ParseFrom(message.Value).OrderId;
+            _logger.LogWarning(ex, "Ignoring duplicate order event for OrderId {OrderId}", orderId);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Order parsing failed:");
         }
+    }
+
+    internal static bool IsDuplicateOrderInsert(Exception? exception)
+    {
+        return exception is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation,
+            TableName: "order",
+            ConstraintName: "order_pkey"
+        };
     }
 
     private static IConsumer<string, byte[]> BuildConsumer(string servers)

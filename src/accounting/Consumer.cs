@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using Confluent.Kafka;
-using Microsoft.Extensions.Logging;
-using Oteldemo;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Oteldemo;
 using System.Diagnostics;
 
 namespace Accounting;
@@ -85,17 +86,34 @@ internal class Consumer : IDisposable
 
     private void ProcessMessage(Message<string, byte[]> message)
     {
+        OrderResult? order = null;
+
         try
         {
-            var order = OrderResult.Parser.ParseFrom(message.Value);
+            order = OrderResult.Parser.ParseFrom(message.Value);
             Log.OrderReceivedMessage(_logger, order);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Order parsing failed.");
+            return;
+        }
 
-            if (_dbConnectionString == null)
+        if (_dbConnectionString == null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var dbContext = new DBContext();
+
+            if (dbContext.Orders.Any(existingOrder => existingOrder.Id == order.OrderId))
             {
+                _logger.LogInformation("Skipping already-processed order {orderId}.", order.OrderId);
                 return;
             }
 
-            using var dbContext = new DBContext();
             var orderEntity = new OrderEntity
             {
                 Id = order.OrderId
@@ -132,10 +150,20 @@ internal class Consumer : IDisposable
             dbContext.Add(shipping);
             dbContext.SaveChanges();
         }
+        catch (DbUpdateException ex) when (IsDuplicateKeyViolation(ex))
+        {
+            _logger.LogInformation(ex, "Skipping replayed order {orderId} after duplicate key violation.", order.OrderId);
+        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Order parsing failed:");
+            _logger.LogError(ex, "Failed to persist order {orderId}.", order.OrderId);
         }
+    }
+
+    internal static bool IsDuplicateKeyViolation(DbUpdateException exception)
+    {
+        return exception.InnerException is PostgresException postgresException
+            && postgresException.SqlState == PostgresErrorCodes.UniqueViolation;
     }
 
     private static IConsumer<string, byte[]> BuildConsumer(string servers)

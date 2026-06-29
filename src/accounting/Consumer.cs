@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using Confluent.Kafka;
-using Microsoft.Extensions.Logging;
-using Oteldemo;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Oteldemo;
 using System.Diagnostics;
 
 namespace Accounting;
@@ -44,10 +45,10 @@ internal class Consumer : IDisposable
         _consumer = BuildConsumer(servers);
         _consumer.Subscribe(TopicName);
 
-       if (_logger.IsEnabled(LogLevel.Information))
-       {
-           _logger.LogInformation("Connecting to Kafka: {servers}", servers);
-       }
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("Connecting to Kafka: {servers}", servers);
+        }
 
         _dbConnectionString = Environment.GetEnvironmentVariable("DB_CONNECTION_STRING");
     }
@@ -62,7 +63,7 @@ internal class Consumer : IDisposable
             {
                 try
                 {
-                    using var activity = MyActivitySource.StartActivity("order-consumed",  ActivityKind.Internal);
+                    using var activity = MyActivitySource.StartActivity("order-consumed", ActivityKind.Internal);
                     var consumeResult = _consumer.Consume();
                     ProcessMessage(consumeResult.Message);
                 }
@@ -85,22 +86,41 @@ internal class Consumer : IDisposable
 
     private void ProcessMessage(Message<string, byte[]> message)
     {
+        OrderResult order;
+
         try
         {
-            var order = OrderResult.Parser.ParseFrom(message.Value);
-            Log.OrderReceivedMessage(_logger, order);
+            order = OrderResult.Parser.ParseFrom(message.Value);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Order parsing failed");
+            return;
+        }
 
-            if (_dbConnectionString == null)
+        Log.OrderReceivedMessage(_logger, order);
+
+        if (_dbConnectionString == null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var dbContext = new DBContext();
+            var orderAlreadyProcessed = dbContext.Orders.Any(existingOrder => existingOrder.Id == order.OrderId);
+            if (orderAlreadyProcessed)
             {
+                _logger.LogInformation("Order {orderId} was already processed; skipping duplicate event", order.OrderId);
                 return;
             }
 
-            using var dbContext = new DBContext();
             var orderEntity = new OrderEntity
             {
                 Id = order.OrderId
             };
             dbContext.Add(orderEntity);
+
             foreach (var item in order.Items)
             {
                 var orderItem = new OrderItemEntity
@@ -132,10 +152,23 @@ internal class Consumer : IDisposable
             dbContext.Add(shipping);
             dbContext.SaveChanges();
         }
+        catch (DbUpdateException ex) when (IsDuplicateOrderInsert(ex, order.OrderId))
+        {
+            _logger.LogInformation(ex, "Order {orderId} was already processed concurrently; skipping duplicate event", order.OrderId);
+        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Order parsing failed:");
+            _logger.LogError(ex, "Persisting order {orderId} failed", order.OrderId);
         }
+    }
+
+    private static bool IsDuplicateOrderInsert(DbUpdateException ex, string orderId)
+    {
+        return ex.InnerException is PostgresException postgresException
+            && postgresException.SqlState == PostgresErrorCodes.UniqueViolation
+            && postgresException.ConstraintName == "order_pkey"
+            && string.Equals(postgresException.TableName, "order", StringComparison.Ordinal)
+            && postgresException.Detail?.Contains($"(order_id)=({orderId})", StringComparison.Ordinal) == true;
     }
 
     private static IConsumer<string, byte[]> BuildConsumer(string servers)

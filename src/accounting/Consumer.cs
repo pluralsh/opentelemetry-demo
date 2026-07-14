@@ -5,6 +5,7 @@ using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
 using Oteldemo;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using System.Diagnostics;
 
 namespace Accounting;
@@ -96,6 +97,12 @@ internal class Consumer : IDisposable
             }
 
             using var dbContext = new DBContext();
+            if (dbContext.Orders.Any(existingOrder => existingOrder.Id == order.OrderId))
+            {
+                _logger.LogInformation("Skipping duplicate order {orderId}", order.OrderId);
+                return;
+            }
+
             var orderEntity = new OrderEntity
             {
                 Id = order.OrderId
@@ -130,12 +137,29 @@ internal class Consumer : IDisposable
                 OrderId = order.OrderId
             };
             dbContext.Add(shipping);
-            dbContext.SaveChanges();
+
+            try
+            {
+                dbContext.SaveChanges();
+            }
+            catch (DbUpdateException ex) when (IsDuplicateOrderException(ex))
+            {
+                _logger.LogInformation(ex, "Skipping duplicate order {orderId}", order.OrderId);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Order parsing failed:");
         }
+    }
+
+    private static bool IsDuplicateOrderException(DbUpdateException exception)
+    {
+        return exception.InnerException is PostgresException postgresException
+            && postgresException.SqlState == PostgresErrorCodes.UniqueViolation
+            && postgresException.ConstraintName == "order_pkey"
+            && postgresException.TableName == "order"
+            && postgresException.SchemaName == "accounting";
     }
 
     private static IConsumer<string, byte[]> BuildConsumer(string servers)

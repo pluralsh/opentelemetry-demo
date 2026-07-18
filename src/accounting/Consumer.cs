@@ -5,6 +5,7 @@ using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
 using Oteldemo;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using System.Diagnostics;
 
 namespace Accounting;
@@ -27,6 +28,8 @@ internal class DBContext : DbContext
 internal class Consumer : IDisposable
 {
     private const string TopicName = "orders";
+    private const string DuplicateKeySqlState = PostgresErrorCodes.UniqueViolation;
+    private const string OrderPrimaryKeyConstraint = "order_pkey";
 
     private ILogger _logger;
     private IConsumer<string, byte[]> _consumer;
@@ -85,16 +88,27 @@ internal class Consumer : IDisposable
 
     private void ProcessMessage(Message<string, byte[]> message)
     {
+        OrderResult order;
+
         try
         {
-            var order = OrderResult.Parser.ParseFrom(message.Value);
-            Log.OrderReceivedMessage(_logger, order);
+            order = OrderResult.Parser.ParseFrom(message.Value);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Order parsing failed.");
+            return;
+        }
 
-            if (_dbConnectionString == null)
-            {
-                return;
-            }
+        Log.OrderReceivedMessage(_logger, order);
 
+        if (_dbConnectionString == null)
+        {
+            return;
+        }
+
+        try
+        {
             using var dbContext = new DBContext();
             var orderEntity = new OrderEntity
             {
@@ -132,11 +146,20 @@ internal class Consumer : IDisposable
             dbContext.Add(shipping);
             dbContext.SaveChanges();
         }
-        catch (Exception ex)
+        catch (DbUpdateException ex) when (IsDuplicateOrder(ex))
         {
-            _logger.LogError(ex, "Order parsing failed:");
+            _logger.LogWarning(ex, "Order {OrderId} was already processed; skipping duplicate write.", order.OrderId);
+        }
+        catch (DbUpdateException ex)
+        {
+            _logger.LogError(ex, "Failed to persist order {OrderId}.", order.OrderId);
         }
     }
+
+    private static bool IsDuplicateOrder(DbUpdateException ex) =>
+        ex.InnerException is PostgresException postgresException &&
+        postgresException.SqlState == DuplicateKeySqlState &&
+        postgresException.ConstraintName == OrderPrimaryKeyConstraint;
 
     private static IConsumer<string, byte[]> BuildConsumer(string servers)
     {
